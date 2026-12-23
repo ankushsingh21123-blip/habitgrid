@@ -62,3 +62,42 @@ def test_delete(c):
     assert c.delete(f"/api/habits/{hid}").status_code == 200
     assert c.delete(f"/api/habits/{hid}").status_code == 404
     assert c.get("/api/habits").get_json() == []
+
+
+def test_stale_actions_cannot_target_a_new_habit(c):
+    first = c.post("/api/habits", json={"name": "Read"}).get_json()["id"]
+    assert c.delete(f"/api/habits/{first}").status_code == 200
+    second = c.post("/api/habits", json={"name": "Write"}).get_json()["id"]
+    assert c.post(f"/api/habits/{first}/checkin").status_code == 404
+    assert c.delete(f"/api/habits/{first}").status_code == 404
+    row, = c.get("/api/habits").get_json()
+    assert row["id"] == second and not row["done_today"]
+
+
+def test_existing_id_survives_upgrade_and_is_never_reused(tmp_path):
+    import sqlite3
+    from contextlib import closing
+    path = tmp_path / "existing.db"
+    with closing(sqlite3.connect(path)) as db:
+        db.execute("CREATE TABLE habits(id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE)")
+        db.execute("INSERT INTO habits VALUES (17, 'Read')")
+        db.commit()
+    c = create_app(str(path)).test_client()
+    assert c.get("/api/habits").get_json()[0]["id"] == 17
+    assert c.delete("/api/habits/17").status_code == 200
+    reopened = create_app(str(path)).test_client()
+    assert reopened.post("/api/habits", json={"name": "New"}).get_json()["id"] > 17
+
+
+def test_checkin_uses_a_single_calendar_day(tmp_path):
+    dates = iter([date(2026, 12, 31), date(2027, 1, 1)])
+    c = create_app(str(tmp_path / "midnight.db"), today_fn=lambda: next(dates)).test_client()
+    hid = c.post("/api/habits", json={"name": "Read"}).get_json()["id"]
+    assert c.post(f"/api/habits/{hid}/checkin").get_json()["done_today"]
+    assert not c.get("/api/habits").get_json()[0]["done_today"]
+
+
+def test_bad_name_types(c):
+    for payload in [None, ["Run"], {"name": None}, {"name": 5}]:
+        assert c.post("/api/habits", json=payload).status_code == 400
+    assert not c.get("/api/habits").get_json()
